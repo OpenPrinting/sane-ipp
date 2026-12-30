@@ -483,7 +483,7 @@ sane_open (SANE_String_Const devicename, SANE_Handle *handle)
      */
     if (devicename == NULL || *devicename == '\0') {
         device = found;
-        while (device != NULL && device->endpoints == NULL) {
+        while (device != NULL && !ipp_sane_device_usable(device)) {
             device = device->next;
         }
     } else {
