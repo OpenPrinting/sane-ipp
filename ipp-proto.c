@@ -759,6 +759,7 @@ struct ipp_job {
     int        job_id;      /* job-id, as assigned by the service */
     char       *format;     /* document-format of the image being read */
     bool       reading;     /* An image body is open on the connection */
+    bool       last;        /* That image is the last one of the job */
     bool       finished;    /* The service said there are no more images */
 };
 
@@ -950,6 +951,26 @@ ipp_job_drain (ipp_job *job)
     }
 }
 
+/* Report whether the response has ended without any image data.
+ *
+ * A connection lost before the data also gives nothing to read, but only
+ * a body read to its end takes the connection out of the receiving state.
+ */
+static bool
+ipp_job_body_empty (ipp_job *job)
+{
+    char         c;
+    http_state_t state;
+
+    if (httpPeek(job->http, &c, 1) != 0) {
+        return false;
+    }
+
+    state = httpGetState(job->http);
+
+    return state == HTTP_STATE_STATUS || state == HTTP_STATE_WAITING;
+}
+
 /* Ask for the next image of the job
  */
 ipp_doc_status
@@ -978,6 +999,11 @@ ipp_job_next_document (ipp_job *job, int *wait_sec,
 
     free(job->format);
     job->format = NULL;
+
+    if (job->last) {
+        job->finished = true;
+        return IPP_DOC_DONE;
+    }
 
     request = ippNewRequest(IPP_OP_GET_NEXT_DOCUMENT_DATA);
     ippAddString(request, IPP_TAG_OPERATION, IPP_TAG_URI,
@@ -1033,21 +1059,29 @@ ipp_job_next_document (ipp_job *job, int *wait_sec,
         return IPP_DOC_ERROR;
     }
 
-    attr = ippFindAttribute(response, "last-document", IPP_TAG_BOOLEAN);
-    if (attr != NULL && ippGetBoolean(attr, 0)) {
-        ipp_proto_dbg("Get-Next-Document-Data: last document");
-        ippDelete(response);
-        job->finished = true;
-        return IPP_DOC_DONE;
-    }
-
-    /* An image is announced by its format. A response without one is
-     * the service saying it has nothing yet, and naming how long to
-     * leave it alone (PWG 5100.17 section 7.2.2).
+    /* An image is announced by its format. The last one may come with
+     * "last-document" already set, or that may follow in a response of
+     * its own, without an image but possibly still with a format.
      */
     attr = ippFindAttribute(response, "document-format", IPP_TAG_MIMETYPE);
     format = attr != NULL ? ippGetString(attr, 0, NULL) : NULL;
 
+    attr = ippFindAttribute(response, "last-document", IPP_TAG_BOOLEAN);
+    if (attr != NULL && ippGetBoolean(attr, 0)) {
+        ipp_proto_dbg("Get-Next-Document-Data: last document");
+        job->last = true;
+
+        if (format == NULL || ipp_job_body_empty(job)) {
+            ippDelete(response);
+            job->finished = true;
+            return IPP_DOC_DONE;
+        }
+    }
+
+    /* A response without an image is the service saying it has nothing
+     * yet, and naming how long to leave it alone (PWG 5100.17 section
+     * 7.2.2).
+     */
     if (format == NULL) {
         int interval = 0;
 
